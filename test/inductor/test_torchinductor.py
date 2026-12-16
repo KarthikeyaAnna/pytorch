@@ -22220,6 +22220,27 @@ if RUN_GPU or HAS_MPS:
         common = check_model_gpu
         device = GPU_TYPE
 
+        def test_full_cross_device_scalar_widening(self):
+            def fn(x, value):
+                return x + torch.full(x.shape, value, dtype=x.dtype, device=x.device)
+
+            x = torch.ones(16, device=self.device, dtype=torch.float32)
+            value = torch.tensor(1.5, dtype=torch.float16)
+            result, codes = run_and_get_code(
+                torch.compile(fn, fullgraph=True), x, value
+            )
+            self.assertEqual(result, fn(x, value), exact_device=True)
+            self.assertNotIn("aten.fill.Tensor", "".join(codes))
+
+        def test_full_cross_device_scalar_int_to_half_overflow(self):
+            def fn(value):
+                return torch.full((2,), value, dtype=torch.float16, device=self.device)
+
+            value = torch.tensor(70000, dtype=torch.int64)
+            for call in (fn, torch.compile(fn, fullgraph=True)):
+                with self.assertRaisesRegex(RuntimeError, "overflow"):
+                    call(value)
+
         def test_full_cross_device_scalar_overflow(self):
             def fn(value):
                 return torch.full((2,), value, dtype=torch.uint8, device="cpu")

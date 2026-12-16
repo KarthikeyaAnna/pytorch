@@ -2673,8 +2673,9 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     )
 
     @onlyAccelerator
+    @parametrize("mode_cls", [FakeTensorMode, CppFakeTensorMode])
     @parametrize("shape", [(), (2,)])
-    def test_fill_tensor_mixed_device(self, device, shape):
+    def test_fill_tensor_mixed_device(self, device, mode_cls, shape):
         device_pairs = [("cpu", device), (device, "cpu")]
         if torch.accelerator.device_count() >= 2:
             device_pairs.append((device, f"{self.device_type}:1"))
@@ -2687,7 +2688,7 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                         destination_device=destination_device,
                         value_device=value_device,
                     ),
-                    FakeTensorMode(),
+                    mode_cls(),
                 ):
                     destination = torch.empty(shape, device=destination_device)
                     value = torch.tensor(1.0, device=value_device)
@@ -2696,9 +2697,10 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     self.assertTrue(is_fake_tensor(result))
 
     @onlyAccelerator
-    def test_fill_tensor_mixed_device_rejects_non_scalar(self, device):
+    @parametrize("mode_cls", [FakeTensorMode, CppFakeTensorMode])
+    def test_fill_tensor_mixed_device_rejects_non_scalar(self, device, mode_cls):
         for op in (aten.fill.Tensor, aten.fill_.Tensor):
-            with self.subTest(op=op), FakeTensorMode():
+            with self.subTest(op=op), mode_cls():
                 destination = torch.empty(2)
                 value = torch.ones(1, device=device)
                 with self.assertRaisesRegex(

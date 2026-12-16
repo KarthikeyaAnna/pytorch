@@ -1375,6 +1375,18 @@ class DecompOneOffTests(TestCase):
         self.assertEqual([t for t in targets if t._schema.is_mutable], [])
         self.assertEqual(gm(dist, angle), torch.polar(dist, angle))
 
+    @onlyAccelerator
+    @skipIfCrossRef
+    def test_cross_device_fill_core_decomposition(self, device):
+        from torch.fx.experimental.proxy_tensor import make_fx
+
+        x = torch.empty(4, dtype=torch.float16, device=device)
+        value = torch.tensor(1.5, dtype=torch.float32)
+        fill = torch.ops.aten.fill.Tensor
+        gm = make_fx(fill, decomposition_table=core_aten_decompositions())(x, value)
+        self.assertNotIn(fill, [node.target for node in gm.graph.nodes])
+        self.assertEqual(gm(x, value), fill(x, value), exact_device=True)
+
     @onlyNativeDeviceTypes
     @skipIfCrossRef
     def test_softshrink_backward_lambd_range(self, device):

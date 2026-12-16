@@ -184,9 +184,6 @@ def fill_tensor(self, value: Tensor):
         value.dim() == 0,
         lambda: f"fill only supports 0-dimension value tensor but got tensor with {value.dim()} dimensions",
     )
-    # Cross-device fill extracts a scalar and checks for overflow, unlike copy.
-    if self.device != value.device and self.dtype != value.dtype:
-        return NotImplemented
     return aten.copy(self, value)
 
 
