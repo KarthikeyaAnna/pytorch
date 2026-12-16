@@ -2673,7 +2673,8 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     )
 
     @onlyAccelerator
-    def test_fill_tensor_mixed_device(self, device):
+    @parametrize("shape", [(), (2,)])
+    def test_fill_tensor_mixed_device(self, device, shape):
         device_pairs = [("cpu", device), (device, "cpu")]
         if torch.accelerator.device_count() >= 2:
             device_pairs.append((device, f"{self.device_type}:1"))
@@ -2688,7 +2689,7 @@ class TestFakeTensorDevice(_TestFakeTensorHelpers, TestCase):
                     ),
                     FakeTensorMode(),
                 ):
-                    destination = torch.empty(2, device=destination_device)
+                    destination = torch.empty(shape, device=destination_device)
                     value = torch.tensor(1.0, device=value_device)
                     result = op(destination, value)
                     self.assertEqual(result.device, destination.device)

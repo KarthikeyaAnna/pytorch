@@ -22220,6 +22220,18 @@ if RUN_GPU or HAS_MPS:
         common = check_model_gpu
         device = GPU_TYPE
 
+        def test_full_cross_device_scalar_overflow(self):
+            def fn(value):
+                return torch.full((2,), value, dtype=torch.uint8, device="cpu")
+
+            compiled = torch.compile(fn, fullgraph=True)
+            value = torch.tensor(3.0, device=self.device)
+            self.assertEqual(compiled(value), fn(value), exact_device=True)
+            value.fill_(300.0)
+            for call in (fn, compiled):
+                with self.assertRaisesRegex(RuntimeError, "overflow"):
+                    call(value)
+
         @requires_cuda_and_triton
         def test_noncontiguous_reshape_cat_backward(self):
             # Cross the 1024-element padding threshold with a non-aligned width.

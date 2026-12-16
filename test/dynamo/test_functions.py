@@ -9645,6 +9645,16 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 self.assertEqual(result.dtype, expected.dtype)
 
     @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
+    def test_full_with_cuda_fill_value_default_device(self):
+        fill_value = torch.tensor(3.5, device="cuda")
+
+        def func():
+            return torch.full((), fill_value)
+
+        result = torch.compile(func, backend="eager", fullgraph=True)()
+        self.assertEqual(result, func(), exact_device=True)
+
+    @unittest.skipIf(not torch.cuda.is_available(), "requires cuda")
     def test_full_with_cross_device_tensor_fill_value(self):
         device_pairs = [("cpu", "cuda"), ("cuda", "cpu")]
         if torch.cuda.device_count() >= 2:
@@ -9666,7 +9676,7 @@ class DefaultsTests(torch._dynamo.test_case.TestCase):
                 result = torch.compile(func, backend="eager", fullgraph=True)(
                     fill_value
                 )
-                self.assertEqual(result, expected)
+                self.assertEqual(result, expected, exact_device=True)
 
     def test_full_with_meta_tensor_fill_value_raises(self):
         def func(fill_value, x, device):
