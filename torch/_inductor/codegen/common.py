@@ -1000,6 +1000,31 @@ def _is_runtime_triton_assert_target() -> bool:
     )
 
 
+# The ops that may take an index-dtype-derived input (CSEVariable.index_dtype_derived)
+# in a body that the int64 version of a dual kernel reuses: their code is the same
+# whatever the width of an integer input, so it is right for both versions. Given such
+# an input, any other op makes the int64 version build its own body
+# (CSEProxy._index_dtype_derived_inputs). See Note [Shared body for the int64 version]
+# in codegen/simd.py.
+_INDEX_DTYPE_AGNOSTIC_OPS = OrderedSet(
+    [
+        "add",
+        "sub",
+        "mul",
+        "neg",
+        "minimum",
+        "maximum",
+        "where",
+        "eq",
+        "ne",
+        "lt",
+        "le",
+        "gt",
+        "ge",
+    ]
+)
+
+
 def check_dtype(
     buffer: IndentedBuffer, var: CSEVariableType, dtype: torch.dtype
 ) -> None:
@@ -1008,7 +1033,12 @@ def check_dtype(
         config.test_configs.runtime_triton_dtype_assert
         and _is_runtime_triton_assert_target()
     ):
-        buffer.writeline(f"tl.static_assert({var}.dtype == {triton_type(dtype)})")
+        written = (
+            V.kernel.index_dtype_or_placeholder
+            if var.index_dtype_derived
+            else triton_type(dtype)
+        )
+        buffer.writeline(f"tl.static_assert({var}.dtype == {written})")
     elif config.test_configs.static_cpp_dtype_assert and backend == "cpp":
         from .cpp_utils import CppCSEVariable, DTYPE_TO_CPP
 
@@ -2261,6 +2291,9 @@ class CSEVariable:
         self.use_count = 1  # track how many times this expression is used
         self.dtype = dtype
         self.shape = shape
+        # Whether this value's dtype follows the kernel's index dtype; see Note [Shared
+        # body for the int64 version] in codegen/simd.py.
+        self.index_dtype_derived = False
 
     def __str__(self) -> str:
         return self.name
@@ -2290,7 +2323,8 @@ if TYPE_CHECKING:
 
 
 class CSE(Generic[CSEVariableType, AugmentedKeyT]):
-    """Common subexpression elimination"""
+    """Common subexpression elimination: maps each expression a kernel generates to
+    the variable that holds it, so that it is computed once."""
 
     def __init__(
         self,
@@ -2377,7 +2411,11 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
         assignment: bool = True,
         dtype: torch.dtype | None = None,
         shape: BlockShapeType = None,
+        index_dtype_derived: bool = False,
     ) -> CSEVariableType:
+        """Return the variable for expr, writing `var = expr` to buffer the first time
+        expr is seen. index_dtype_derived marks a new variable as
+        CSEVariable.index_dtype_derived."""
         if isinstance(expr, OpsValue):
             expr = expr.value
 
@@ -2405,6 +2443,7 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
             shape = ()
         if not var:
             var = self.newvar(bounds, dtype, shape)
+            var.index_dtype_derived = index_dtype_derived
             self.put(cache_key, var)
             if write:
                 if V.kernel.current_node:
@@ -2443,6 +2482,15 @@ class CSE(Generic[CSEVariableType, AugmentedKeyT]):
 
         else:
             var.bounds = var.bounds.tighten(bounds)
+            if index_dtype_derived and not var.index_dtype_derived:
+                # This code was first generated for a value that does not follow the
+                # index dtype, so its earlier uses were not checked against
+                # _INDEX_DTYPE_AGNOSTIC_OPS.
+                V.kernel.mark_body_not_reusable_for_int64(
+                    "a value that follows the index dtype has the same code as one "
+                    "that does not"
+                )
+                var.index_dtype_derived = True
             var.use_count += 1
 
         return var
@@ -2496,6 +2544,16 @@ class Kernel(CodeGen, Generic[CSEVariableType]):
     newvar_prefix: str = ""
     suffix: str = ""
     overrides: Callable[[], OpsHandler[Any]] | None = None
+    # Only a SIMDKernel whose body the int64 version of a dual kernel reuses sets
+    # these; see SIMDKernel.__init__.
+    write_index_dtype_as_placeholder: bool = False
+    _body_not_reusable_for_int64_reason: str | None = None
+
+    def mark_body_not_reusable_for_int64(self, reason: str) -> None:
+        """Make the int64 version of this kernel generate its own body instead of
+        reusing this one. The first reason given is kept, for the log."""
+        if self._body_not_reusable_for_int64_reason is None:
+            self._body_not_reusable_for_int64_reason = reason
 
     def __init__(
         self, args: KernelArgs | None = None, increase_kernel_count: bool = True
@@ -3054,8 +3112,29 @@ class CSEProxy(DefaultHandler):
         self.kernel = kernel
         self.parent_handler = parent_handler
 
+    def _index_dtype_derived_inputs(
+        self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]
+    ) -> bool:
+        """Whether an input of op name is index-dtype-derived
+        (CSEVariable.index_dtype_derived), in a body that the int64 version of a dual
+        kernel reuses. Such an input is int64 in the int64 version although its
+        recorded dtype is int32, so unless the op is in _INDEX_DTYPE_AGNOSTIC_OPS, the
+        int64 version builds its own body."""
+        if not self.kernel.write_index_dtype_as_placeholder:
+            return False
+        derived = any(
+            isinstance(x, CSEVariable) and x.index_dtype_derived
+            for x in pytree.tree_leaves((args, kwargs))
+        )
+        if derived and name not in _INDEX_DTYPE_AGNOSTIC_OPS:
+            self.kernel.mark_body_not_reusable_for_int64(
+                f"{name} reads a value computed from the index arithmetic"
+            )
+        return derived
+
     def _default(self, name: str, args: tuple[Any, ...], kwargs: dict[str, Any]) -> Any:
         bounds = self._bound_variable(name, *args, **kwargs)
+        derived_inputs = self._index_dtype_derived_inputs(name, args, kwargs)
 
         value = getattr(self.parent_handler, name)(*args, **kwargs)
         dtype_handler = DtypePropagationOpsHandler()
@@ -3122,6 +3201,9 @@ class CSEProxy(DefaultHandler):
                 bounds=bounds,
                 dtype=var_dtype,
                 shape=var_shape,
+                # A shared body is generated as the int32 version, so an int32
+                # result computed from derived inputs is derived too.
+                index_dtype_derived=derived_inputs and var_dtype == torch.int32,
             )
 
             csevar.update_on_args(name, args, kwargs)
@@ -3297,6 +3379,7 @@ class CSEProxy(DefaultHandler):
     def store(
         self, name: str, index: sympy.Expr, value: CSEVariable, mode: StoreMode = None
     ) -> None:
+        self._index_dtype_derived_inputs("store", (value,), {})
         self.kernel.store_buffer_names.add(name)
         # Update store cache when mode is None or "tma"
         if mode != "atomic_add":
@@ -3315,9 +3398,11 @@ class CSEProxy(DefaultHandler):
 
     # pyrefly: ignore [bad-override]
     def partial_accumulate(self, *args: Any) -> None:
+        self._index_dtype_derived_inputs("partial_accumulate", args, {})
         self.kernel.partial_accumulate(*args)
 
     def store_reduction(self, name: str, index: sympy.Expr, value: CSEVariable) -> None:
+        self._index_dtype_derived_inputs("store_reduction", (value,), {})
         self.kernel.store_buffer_names.add(name)
         self._update_store_cache(name, value)
 
@@ -3336,6 +3421,7 @@ class CSEProxy(DefaultHandler):
         value: CSEVariable | tuple[CSEVariable, ...],
     ) -> CSEVariable | tuple[CSEVariable, ...]:
         self.kernel.num_reduction += 1
+        self._index_dtype_derived_inputs("reduction", (value,), {})
         return self.kernel.reduction(dtype, src_dtype, reduction_type, value)
 
     def scan(
@@ -3347,6 +3433,7 @@ class CSEProxy(DefaultHandler):
         ],
         values: tuple[CSEVariable, ...],
     ) -> tuple[CSEVariable, ...]:
+        self._index_dtype_derived_inputs("scan", values, {})
         return self.kernel.scan(dtypes, combine_fn, values)
 
     def sort(
@@ -3356,6 +3443,7 @@ class CSEProxy(DefaultHandler):
         stable: bool,
         descending: bool,
     ) -> tuple[CSEVariable, ...]:
+        self._index_dtype_derived_inputs("sort", values, {})
         return self.kernel.sort(dtypes, values, stable, descending)
 
     def bucketize(
@@ -3428,6 +3516,9 @@ class CSEProxy(DefaultHandler):
         would re-index offsets in a non-decreasing order (e.g. the second output
         of torch.sort(offsets)).  Otherwise, the result is undefined.
         """
+        self._index_dtype_derived_inputs(
+            "bucketize", (values, boundary_indices, sorter_indices), {}
+        )
         return self.kernel.bucketize(
             values,
             boundaries,

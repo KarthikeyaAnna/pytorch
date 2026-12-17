@@ -2113,6 +2113,12 @@ avoid_32bit_indexing_guards: bool = False
 # wrapper or triton.autotune_at_compile_time.
 dual_index_dtype_kernels: bool = False
 
+# With dual_index_dtype_kernels, generate the body of a kernel's int64 version from its
+# int32 version instead of generating it again from the nodes. This covers most kernels,
+# not all: one whose body depends on the index dtype generates its own int64 body. See
+# Note [Shared body for the int64 version] in codegen/simd.py.
+dual_index_dtype_shared_body: bool = True
+
 # For the user-written Triton kernels compiled with the model, ignore the unsupported
 # arguments passed to the @triton.autotune in the user's code; this is unsafe, as
 # ignoring the unsupported args may lead to unexpected autotuning behavior: don't
