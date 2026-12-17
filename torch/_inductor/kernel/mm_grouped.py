@@ -14,17 +14,28 @@ from torch.nn.functional import ScalingType, SwizzleType
 from torch.utils._triton import has_triton
 
 from ..codegen.wrapper import PythonWrapperCodegen
-from ..ir import ChoiceCaller, FlexibleLayout, is_unaligned, Layout, TensorBox
+from ..ir import (
+    ChoiceCaller,
+    FixedLayout,
+    FlexibleLayout,
+    is_unaligned,
+    Layout,
+    TensorBox,
+)
 from ..lowering import fallback_handler, register_lowering
 from ..select_algorithm import (
     autotune_select_algorithm,
     ExternKernelChoice,
     realize_inputs,
+    SymbolicGridFn,
     TritonTemplate,
 )
 from ..utils import (
+    _descriptor_max_offset,
     _descriptor_shape_fits_in_int32,
+    _descriptor_shapes_fit_in_int32,
     _tma_descriptor_max_offset_fits_in_int32,
+    _use_xpu_descriptor_template_for_layout,
     flydsl_device_properties,
     flydsl_xcc_count,
     get_gpu_shared_memory,
@@ -37,6 +48,7 @@ from ..utils import (
     use_flydsl_gemm_template,
     use_nv_universal_gemm_template,
     use_triton_template,
+    xpu_descriptor_store_compatible,
 )
 from .mm_common import (
     _fits_int32_buffer_span,
@@ -74,6 +86,42 @@ _NV_CONFIGS = [
     for num_stages in [3, 4]
     for num_warps in [4, 8]
 ]
+
+
+def _xpu_configs(tiles) -> list[Config]:
+    return [
+        Config(
+            {
+                "BLOCK_M": block_size_m,
+                "BLOCK_N": block_size_n,
+                "BLOCK_K": block_size_k,
+                "USE_DESC_STORE": use_desc_store,
+            },
+            num_stages=num_stages,
+            num_warps=num_warps,
+        )
+        for block_size_m, block_size_n, block_size_k, num_stages, num_warps in tiles
+        for use_desc_store in (False, True)
+    ]
+
+
+# Configs of the XPU template, tuned on Xe2 (BMG). The A/B tensor descriptors lower
+# to 2D block loads, so num_stages is the 2D block prefetch distance rather than a
+# shared memory pipeline depth. USE_DESC_STORE stores a ragged-M output tile through
+# a per-group descriptor, see _use_xpu_grouped_mm_descriptor_store.
+_XPU_CONFIGS = _xpu_configs(
+    (
+        (256, 256, 32, 2, 32),
+        (256, 128, 64, 2, 32),
+        (128, 256, 64, 2, 32),
+        (128, 128, 64, 3, 16),
+        (64, 256, 64, 3, 16),
+        (32, 256, 64, 3, 8),
+        (16, 256, 64, 3, 8),
+    )
+)
+# Only for problems whose output is too small for the tiles above to fill the device.
+_XPU_SMALL_PROBLEM_CONFIGS = _xpu_configs(((64, 128, 32, 2, 16), (64, 64, 64, 2, 16)))
 
 
 def grouped_mm_configs():
@@ -130,6 +178,26 @@ triton_scaled_grouped_mm_template = TritonTemplate(
     name="scaled_grouped_mm",
     grid=persistent_grouped_mm_grid,
     source=load_kernel_template("triton_mm_grouped"),
+)
+
+
+@SymbolicGridFn
+def xpu_grouped_mm_grid(g, m, n, meta, *, cdiv):
+    """One program per output tile. Group sizes are only known on device, so a ragged
+    M or N launches an upper bound in which every group adds at most one partial tile."""
+    m_tiles = cdiv(m, meta["BLOCK_M"])
+    n_tiles = cdiv(n, meta["BLOCK_N"])
+    if meta["A_IS_2D"] and not meta["B_IS_2D"]:
+        return ((m_tiles + g) * n_tiles, 1, 1)
+    if meta["B_IS_2D"] and not meta["A_IS_2D"]:
+        return (m_tiles * (n_tiles + g), 1, 1)
+    return (g * m_tiles * n_tiles, 1, 1)
+
+
+triton_xpu_grouped_mm_template = TritonTemplate(
+    name="grouped_mm_xpu",
+    grid=xpu_grouped_mm_grid,
+    source=load_kernel_template("triton_mm_grouped_xpu"),
 )
 
 cutedsl_grouped_mm_template = CuteDSLTemplate(
@@ -265,7 +333,95 @@ def get_flydsl_grouped_mm_template_kwargs(
     ]
 
 
-def has_grouped_mm_triton_support() -> bool:
+def _use_xpu_grouped_mm_descriptor_store(
+    layout: Layout, a_is_2d: bool, b_is_2d: bool
+) -> bool:
+    """Whether a ragged-M grouped GEMM can store its output tiles through a
+    descriptor ending at each group's last row: XPU masked pointer stores bound
+    by a runtime group size cannot lower to 2D block stores, but a descriptor
+    store can, letting the hardware drop rows past the group. Beyond
+    xpu_descriptor_store_compatible, that needs more than one output row, since a
+    single row drops out of the store index and leaves a 1D descriptor for the 2D
+    tile, and an int32 max offset."""
+    return (
+        a_is_2d
+        and not b_is_2d
+        and xpu_descriptor_store_compatible(layout)
+        and not V.graph.sizevars.statically_known_equals(layout.size[-2], 1)
+        and _descriptor_shapes_fit_in_int32(
+            [[_descriptor_max_offset(layout.size, layout.stride)]], add_guards=True
+        )
+    )
+
+
+def _xpu_grouped_mm_configs(g, m, n, a_is_2d: bool, b_is_2d: bool) -> list[Config]:
+    if has_free_symbols((g, m)):
+        return _XPU_CONFIGS
+    configs = _XPU_CONFIGS
+    if not has_free_symbols((n,)):
+        # Ragged M or N gives a 2D output, otherwise it is [g, m, n].
+        num_outputs = m * n if a_is_2d != b_is_2d else g * m * n
+        if num_outputs <= 2**20:
+            configs = configs + _XPU_SMALL_PROBLEM_CONFIGS
+    m_avg = m // g if a_is_2d and not b_is_2d else m
+    # Tall tiles waste the rows of small groups, short tiles lose on large groups.
+    return [
+        c
+        for c in configs
+        if c.kwargs["BLOCK_M"] <= max(16, 2 * m_avg)
+        and not (m_avg >= 512 and c.kwargs["BLOCK_M"] <= 32)
+    ]
+
+
+def _append_xpu_grouped_mm_choices(
+    choices: list[ChoiceCaller],
+    input_nodes: list[Any],
+    layout: Layout,
+    mat_a: TensorBox,
+    mat_b: TensorBox,
+    g,
+    m,
+    n,
+    a_is_2d: bool,
+    b_is_2d: bool,
+) -> None:
+    # The XPU template only loads through tensor descriptors. One range check
+    # installs at most one guard, and none if it fails.
+    operands = [(mat.get_size(), mat.get_stride()) for mat in (mat_a, mat_b)]
+    if not _descriptor_shapes_fit_in_int32(
+        [[*size, _descriptor_max_offset(size, stride)] for size, stride in operands],
+        add_guards=True,
+    ):
+        return
+    kwargs = {
+        "A_IS_2D": a_is_2d,
+        "B_IS_2D": b_is_2d,
+        "A_IS_K_MAJOR": mat_a.get_stride()[-1] == 1,
+        "B_IS_K_MAJOR": mat_b.get_stride()[-2] == 1,
+    }
+    use_desc_store = _use_xpu_grouped_mm_descriptor_store(layout, a_is_2d, b_is_2d)
+    for config in _xpu_grouped_mm_configs(g, m, n, a_is_2d, b_is_2d):
+        if config.kwargs["USE_DESC_STORE"] and not use_desc_store:
+            continue
+        triton_xpu_grouped_mm_template.maybe_append_choice(
+            choices,
+            input_nodes=input_nodes,
+            layout=layout,
+            num_stages=config.num_stages,
+            num_warps=config.num_warps,
+            call_sizes=(g, m, n),
+            tma_store=config.kwargs["USE_DESC_STORE"],
+            **kwargs,
+            **config.kwargs,
+        )
+
+
+def has_grouped_mm_triton_support(
+    device: torch.device | None = None, dtype: torch.dtype = torch.bfloat16
+) -> bool:
+    if device is not None and device.type == "xpu":
+        # The XPU gate takes a layout but reads only its device and dtype.
+        return _use_xpu_descriptor_template_for_layout(FixedLayout(device, dtype, [1]))
     if not torch.cuda.is_available():
         return False
     if torch.version.hip:
@@ -405,7 +561,9 @@ def can_use_triton_kernel(
     bias: TensorBox | None,
     scale_result: TensorBox | None,
 ) -> bool:
-    if not has_grouped_mm_triton_support():
+    device = mat_a.get_device_or_error()
+    # Grouped mm outputs mat_a's dtype.
+    if not has_grouped_mm_triton_support(device, mat_a.get_dtype()):
         return False
     if not has_triton():
         return False
@@ -560,7 +718,17 @@ def _tuned_grouped_mm_common(
 
     scaled = scale_a is not None
 
-    if (
+    if layout.device.type == "xpu":
+        if (
+            is_nonzero
+            and not scaled
+            and use_triton_template(layout)
+            and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
+        ):
+            _append_xpu_grouped_mm_choices(
+                choices, input_nodes, layout, mat_a, mat_b, g, m, n, a_is_2d, b_is_2d
+            )
+    elif (
         is_nonzero
         and use_triton_template(layout)
         and can_use_triton_kernel(mat_a, mat_b, offs, bias, scale_result)
