@@ -7387,9 +7387,10 @@ def quantize_tensor(
     Automatic autograd is not supported for this op, users are encouraged to define
     their own derivative.
 
-    This implementation currently requires an NVIDIA SM100 or newer GPU and the optional
-    ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages. The hardware support may
-    expand in the future.
+    On CUDA, this implementation currently requires an NVIDIA SM100 or newer GPU
+    and the optional ``nvidia-cutlass-dsl`` and ``apache-tvm-ffi`` packages.
+    The hardware support may expand in the future.
+    On XPU, this implementation requires Triton with XPU support.
 
     Args:
         input (Tensor): Tensor with at least two dimensions and dtype
@@ -7411,15 +7412,17 @@ def quantize_tensor(
           to the inner scale and inverse inner scale corresponding to that region.
           Currently supported values: ``ScalingAlgorithm.MXFP_E8M0_RU``.
         swizzle_type (SwizzleType): The swizzle to apply to output inner scale.
-          Currently supported values: ``SwizzleType.NO_SWIZZLE`` and
+          Currently supported values on CUDA: ``SwizzleType.NO_SWIZZLE`` and
           ``SwizzleType.SWIZZLE_32_4_4``.
+          XPU supports only ``SwizzleType.NO_SWIZZLE``.
         scaling_type_use_square_block_size (bool, optional): When ``True``,
           modify the size of the local region corresponding to a single scale
           value to be a square (for example, modify ``1x32`` to be ``32x32``).
           Square scaling is supported only for ``mxfp8``.
           Note that the output scale size is still controlled by ``scaling_type``
           and ``swizzle_type``. If this flag is ``True``, currently only
-          ``SwizzleType.SWIZZLE_32_4_4`` is supported. Default: ``False``.
+          ``SwizzleType.SWIZZLE_32_4_4`` is supported on CUDA. XPU supports
+          square scaling with ``SwizzleType.NO_SWIZZLE``. Default: ``False``.
 
     Returns:
         tuple[Tensor, Tensor]: Quantized data preserving the input axis positions,
