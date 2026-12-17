@@ -21,4 +21,18 @@ std::vector<Tensor> _quantize_tensor_xpu(
       "with XPU support, and the native Triton JIT enabled");
 }
 
+std::vector<Tensor> _quantize_tensor_dual_xpu(
+    const Tensor& /*input*/,
+    at::IntArrayRef /*dim*/,
+    int64_t /*scaling_type*/,
+    ScalarType /*qdata_dtype*/,
+    int64_t /*scaling_algorithm*/,
+    int64_t /*swizzle_type*/,
+    bool /*scaling_type_use_square_block_size*/) {
+  TORCH_CHECK(
+      false,
+      "torch._quantize_tensor_dual on XPU requires an Intel GPU, Triton >= 3.6 "
+      "with XPU support, and the native Triton JIT enabled");
+}
+
 }  // namespace at::native
