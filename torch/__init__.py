@@ -1880,6 +1880,7 @@ def use_deterministic_algorithms(
         * :func:`torch.nn.functional.interpolate` when attempting to differentiate an MPS tensor
           in some cases
         * :class:`torch.nn.CTCLoss` when attempting to differentiate a CUDA tensor
+        * :class:`torch.nn.AdaptiveAvgPool3d` when attempting to differentiate a CUDA tensor
 
     The following normally-nondeterministic operations will throw a
     :class:`RuntimeError` when ``mode=True``:
@@ -1888,7 +1889,6 @@ def use_deterministic_algorithms(
           with ``return_indices=False`` when attempting to differentiate a CUDA or XPU tensor
         * :class:`torch.nn.AvgPool3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveAvgPool2d` when attempting to differentiate a CUDA tensor
-        * :class:`torch.nn.AdaptiveAvgPool3d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.AdaptiveMaxPool2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.FractionalMaxPool2d` when attempting to differentiate a CUDA tensor
         * :class:`torch.nn.FractionalMaxPool3d` when attempting to differentiate a CUDA tensor

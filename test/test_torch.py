@@ -62,7 +62,7 @@ from torch.testing._internal.common_device_type import (
     preserves_device_selection,
     dtypes, dtypesIfCUDA, dtypesIfCPU, dtypesIfXPU, deviceCountAtLeast,
     skipMeta, PYTORCH_CUDA_MEMCHECK, largeTensorTest, onlyNativeDeviceTypes, skipCUDAIfNotRocm,
-    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf)
+    get_all_device_types, skipXLA, onlyAccelerator, skipCUDAIf, tol, toleranceOverride)
 import torch.backends.quantized
 import torch.testing._internal.data
 from torch.testing._internal.common_cuda import (
@@ -1457,7 +1457,48 @@ class TestTorchDeviceType(TestCase):
         self.check_nondeterministic_alert(
             lambda: res.backward(grad, retain_graph=True),
             f'adaptive_avg_pool3d_backward_{device_type}',
-            device_type in NONDETERMINISTIC_ALERT_DEVICES)
+            device_type == 'xpu')
+
+    @onlyCUDA
+    @dtypes(*floating_types_and(torch.half, torch.bfloat16))
+    @toleranceOverride({
+        torch.bfloat16: tol(atol=2e-2, rtol=2e-2),
+        torch.float16: tol(atol=1e-2, rtol=1e-2),
+        torch.float32: tol(atol=1e-5, rtol=1e-5),
+        torch.float64: tol(atol=1e-10, rtol=1e-10),
+    })
+    def test_deterministic_AdaptiveAvgPool3d(self, device, dtype):
+        # Non-divisible downsampling (the former atomicAdd path), divisible,
+        # global pooling, upsampling, widths below the 4 elements per thread,
+        # unbatched input and channels_last_3d.
+        for shape, out_size, channels_last in (
+            ((2, 3, 9, 11, 13), (4, 5, 6), False),
+            ((2, 3, 9, 30, 30), (5, 7, 7), False),
+            ((2, 3, 10, 14, 14), (5, 7, 7), False),
+            ((2, 3, 6, 7, 8), (1, 1, 1), False),
+            ((2, 3, 3, 4, 5), (7, 9, 11), False),
+            ((1, 2, 97, 1, 3), (13, 1, 2), False),
+            ((3, 5, 7, 6), (2, 4, 5), False),
+            ((2, 3, 9, 11, 13), (4, 5, 6), True),
+        ):
+            input_tensor = make_tensor(shape, device=device, dtype=dtype, low=-1, high=1)
+            grad_out = make_tensor(
+                shape[:-3] + out_size, device=device, dtype=dtype, low=-1, high=1
+            )
+            if channels_last:
+                input_tensor = input_tensor.contiguous(memory_format=torch.channels_last_3d)
+                grad_out = grad_out.contiguous(memory_format=torch.channels_last_3d)
+
+            # The default path is the deterministic one.
+            grad_in_1 = torch.ops.aten._adaptive_avg_pool3d_backward(grad_out, input_tensor)
+            with DeterministicGuard(True):
+                grad_in_2 = torch.ops.aten._adaptive_avg_pool3d_backward(grad_out, input_tensor)
+            self.assertEqual(grad_in_1, grad_in_2, atol=0, rtol=0)
+
+            ref = torch.ops.aten._adaptive_avg_pool3d_backward(
+                grad_out.cpu().double(), input_tensor.cpu().double()
+            ).to(dtype)
+            self.assertEqual(grad_in_1.cpu(), ref)
 
     @skipIfTorchInductor("https://github.com/pytorch/pytorch/issues/113707")
     def test_nondeterministic_alert_MaxPool3d(self, device):

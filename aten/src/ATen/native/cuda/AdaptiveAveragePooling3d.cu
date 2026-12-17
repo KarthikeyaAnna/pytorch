@@ -4,8 +4,9 @@
 #include <ATen/Dispatch.h>
 #include <ATen/TensorUtils.h>
 #include <ATen/Utils.h>
-#include <ATen/cuda/Atomic.cuh>
 #include <ATen/cuda/CUDAContext.h>
+#include <ATen/cuda/detail/IntegerDivider.cuh>
+#include <ATen/ceil_div.h>
 #include <c10/util/Exception.h>
 
 #ifndef AT_PER_OPERATOR_HEADERS
@@ -21,6 +22,7 @@
 #include <ATen/native/AdaptivePooling.h>
 
 #include <algorithm>
+#include <limits>
 #include <cfloat>
 #include <cmath>
 
@@ -171,17 +173,21 @@ __global__ void adaptiveaveragegradinput(
 
   // select input plane
   int64_t i_plane = blockIdx.x + offsetZ;
-  it = i_plane % isizeT; // output frame/time
-  int d = i_plane / isizeT; // slice/feature
+  it = i_plane % isizeT; // input frame/time
+  int64_t d = i_plane / isizeT; // slice/feature
 
-  // output frame/time range is fixed.
+  // Input pixel i is covered by exactly the output pixels
+  // [start_index(i, isize, osize), end_index(i, isize, osize)) for every isize
+  // and osize, divisible or not, so each gradInput element can gather its
+  // gradient in a fixed order without atomics.
   int ostartT = start_index(it, isizeT, osizeT);
   int oendT = end_index(it, isizeT, osizeT);
 
   // gradInput offset by slice/feature and frame/time.
   scalar_t *gradInput_dt = gradInput + i_plane*isizeH*isizeW;
   // gradOutput offset by slice/feature and earliest relevant frame/time
-  const scalar_t *gradOutput_dt = gradOutput + (d*osizeT + ostartT)*osizeH*osizeW;
+  const scalar_t *gradOutput_dt =
+      gradOutput + (d*osizeT + ostartT)*static_cast<int64_t>(osizeH)*osizeW;
 
   // For all input pixels...
   for (ih = istartH; ih < iendH; ih += istepH) {
@@ -193,8 +199,8 @@ __global__ void adaptiveaveragegradinput(
       int oendW = end_index(iw, isizeW, osizeW);
 
       // Compute the gradients from corresponding output pixels
-      scalar_t *ptr_gradInput = gradInput_dt + ih*isizeW + iw;
       const scalar_t *ptr_gradOutput = gradOutput_dt;
+      accscalar_t sum = 0;
 
       // for all relevant output pixels
       int ot, oh, ow;
@@ -205,12 +211,12 @@ __global__ void adaptiveaveragegradinput(
           for (ow = ostartW; ow < oendW; ++ow) {
             int kW = end_index(ow, osizeW, isizeW) - start_index(ow, osizeW, isizeW);
             const accscalar_t divide_factor = kW * kH * kT;
-            accscalar_t grad_delta = static_cast<accscalar_t>(ptr_gradOutput[oh*osizeW + ow] / divide_factor);
-            *ptr_gradInput += static_cast<scalar_t>(grad_delta);
+            sum += static_cast<accscalar_t>(ptr_gradOutput[oh*osizeW + ow]) / divide_factor;
           }
         }
         ptr_gradOutput += osizeH*osizeW; // next output frame
       }
+      gradInput_dt[ih*isizeW + iw] = static_cast<scalar_t>(sum);
     }
   }
 }
@@ -239,97 +245,115 @@ void adaptiveaveragegradinput_loop(
   }
 }
 
-/*
- * Description:
- *    This function computes the gradInput from gradOutput.
- *
- *    gridDim.y blocks work together on a single 2D output plane specified by
- *    (blockIdx.x + offsetZ).
- *
- *    (uses atomic add)
- *
- */
-template <typename scalar_t>
-__global__ void atomicadaptiveaveragegradinput(
-    scalar_t *gradInput, const scalar_t *gradOutput,
+constexpr int kAdaptiveAvgPool3dGatherVec = 4;  // gradInput elements per thread, along W
+
+// Fast backward (32-bit indexing): each thread gathers kAdaptiveAvgPool3dGatherVec
+// consecutive gradInput elements of one row in a fixed order (bitwise
+// reproducible, no atomics). With 0 <= a < b and a * c < 2^31,
+// start_index(a, b, c) = (a * c) / b and end_index(a, b, c) = ((a + 1) * c - 1) / b + 1.
+template <typename scalar_t, typename accscalar_t, bool DIVISIBLE>
+C10_LAUNCH_BOUNDS_1(256)
+__global__ void adaptiveaveragegradinput_fast(
+    scalar_t* __restrict__ gradInput, const scalar_t* __restrict__ gradOutput,
     int isizeT, int isizeH, int isizeW,
     int osizeT, int osizeH, int osizeW,
-    int64_t offsetZ)
+    at::cuda::detail::IntDivider<uint32_t> divIsizeT,
+    at::cuda::detail::IntDivider<uint32_t> divIsizeH,
+    at::cuda::detail::IntDivider<uint32_t> divIsizeW,
+    at::cuda::detail::IntDivider<uint32_t> divOsizeT,
+    at::cuda::detail::IntDivider<uint32_t> divOsizeH,
+    at::cuda::detail::IntDivider<uint32_t> divOsizeW,
+    at::cuda::detail::IntDivider<uint32_t> divGroupsW,
+    int total, accscalar_t inv_window)
 {
-  // iterators on output pixels
-  int ot, oh, ow;
+  constexpr int VEC = kAdaptiveAvgPool3dGatherVec;
+  const int index = blockIdx.x * blockDim.x + threadIdx.x;
+  if (index >= total) {
+    return;
+  }
+  // index = ((plane * isizeH) + ih) * groupsW + group
+  const auto qr = divGroupsW.divmod(index);
+  const auto pr = divIsizeH.divmod(qr.div);
+  const auto st = divIsizeT.divmod(pr.div);
+  const int iw0 = static_cast<int>(qr.mod) * VEC;
+  const int ih = pr.mod;
+  const int plane = pr.div;
+  const int d = st.div;
+  const int it = st.mod;
 
-  // compute offsets based on thread/block ID
-  int ostartH = blockIdx.y * blockDim.y + threadIdx.y;
-  int oendH = osizeH;
-  int ostepH = gridDim.y * blockDim.y;
-  int ostartW = threadIdx.x;
-  int oendW = osizeW;
-  int ostepW = blockDim.x;
-
-  // select output plane
-  int64_t o_plane = blockIdx.x + offsetZ;
-  ot = o_plane % osizeT; // output frame/time
-  int d = o_plane / osizeT; // output slice/feature
-
-  // input frame/time range is fixed.
-  int istartT = start_index(ot, osizeT, isizeT);
-  int iendT = end_index(ot, osizeT, isizeT);
-  int kT = iendT - istartT;
-
-  // gradInput offset by slice/feature and earliest relevant frame/time
-  scalar_t *gradInput_nt = gradInput + (d*isizeT + istartT)*isizeH*isizeW;
-  // gradOutput offset by slice/feature and frame/time
-  const scalar_t *gradOutput_nt = gradOutput + o_plane*osizeH*osizeW;
-
-  // For all output pixels...
-  for (oh = ostartH; oh < oendH; oh += ostepH) {
-    int istartH = start_index(oh, osizeH, isizeH);
-    int iendH = end_index(oh, osizeH, isizeH);
-    int kH = iendH - istartH;
-
-    for (ow = ostartW; ow < oendW; ow += ostepW) {
-      int istartW = start_index(ow, osizeW, isizeW);
-      int iendW = end_index(ow, osizeW, isizeW);
-      int kW = iendW - istartW;
-
-      // Compute the gradients from corresponding input pixels
-      scalar_t *ptr_gradInput = gradInput_nt + istartH*isizeW + istartW;
-      const scalar_t *ptr_gradOutput = gradOutput_nt + oh*osizeW + ow;
-      scalar_t grad_delta = *ptr_gradOutput / kT / kH / kW;
-
-      int it, ih, iw;
-      for (it = 0; it < kT; ++it) {
-        for (ih = 0; ih < kH; ++ih) {
-          for (iw = 0; iw < kW; ++iw) {
-            gpuAtomicAddNoReturn(&(ptr_gradInput[ih*isizeW + iw]), grad_delta);
+  accscalar_t sum[VEC];
+  if constexpr (DIVISIBLE) {
+    // isize % osize == 0 in every dimension: one covering output, window
+    // isize / osize. divOsize* hold the window sizes here.
+    const int ot = divOsizeT.div(it), oh = divOsizeH.div(ih);
+    const scalar_t* row = gradOutput + ((d * osizeT + ot) * osizeH + oh) * osizeW;
+#pragma unroll
+    for (int v = 0; v < VEC; ++v) {
+      sum[v] = static_cast<accscalar_t>(row[divOsizeW.div(::min(iw0 + v, isizeW - 1))]) * inv_window;
+    }
+  } else {
+    auto start = [](int a, int c, const at::cuda::detail::IntDivider<uint32_t>& b) {
+      return static_cast<int>(b.div(a * c));
+    };
+    auto end = [](int a, int c, const at::cuda::detail::IntDivider<uint32_t>& b) {
+      return static_cast<int>(b.div((a + 1) * c - 1)) + 1;
+    };
+    const int oT0 = start(it, osizeT, divIsizeT), oT1 = end(it, osizeT, divIsizeT);
+    const int oH0 = start(ih, osizeH, divIsizeH), oH1 = end(ih, osizeH, divIsizeH);
+    int oW0[VEC], oW1[VEC];
+#pragma unroll
+    for (int v = 0; v < VEC; ++v) {
+      const int iw = ::min(iw0 + v, isizeW - 1);
+      oW0[v] = start(iw, osizeW, divIsizeW);
+      oW1[v] = end(iw, osizeW, divIsizeW);
+      sum[v] = 0;
+    }
+    const scalar_t* gradOutputPlane = gradOutput + d * osizeT * osizeH * osizeW;
+    for (int ot = oT0; ot < oT1; ++ot) {
+      const accscalar_t wT = accscalar_t(1) /
+          (end(ot, isizeT, divOsizeT) - start(ot, isizeT, divOsizeT));
+      accscalar_t frameSum[VEC];
+#pragma unroll
+      for (int v = 0; v < VEC; ++v) {
+        frameSum[v] = 0;
+      }
+      for (int oh = oH0; oh < oH1; ++oh) {
+        const accscalar_t wH = accscalar_t(1) /
+            (end(oh, isizeH, divOsizeH) - start(oh, isizeH, divOsizeH));
+        const scalar_t* row = gradOutputPlane + (ot * osizeH + oh) * osizeW;
+        accscalar_t rowSum[VEC];
+#pragma unroll
+        for (int v = 0; v < VEC; ++v) {
+          rowSum[v] = 0;
+        }
+        for (int ow = oW0[0]; ow < oW1[VEC - 1]; ++ow) {
+          const accscalar_t g = static_cast<accscalar_t>(row[ow]) /
+              (end(ow, isizeW, divOsizeW) - start(ow, isizeW, divOsizeW));
+#pragma unroll
+          for (int v = 0; v < VEC; ++v) {
+            if (ow >= oW0[v] && ow < oW1[v]) {
+              rowSum[v] += g;
+            }
           }
         }
-        ptr_gradInput += isizeH*isizeW; // next input frame
+#pragma unroll
+        for (int v = 0; v < VEC; ++v) {
+          frameSum[v] += rowSum[v] * wH;
+        }
+      }
+#pragma unroll
+      for (int v = 0; v < VEC; ++v) {
+        sum[v] += frameSum[v] * wT;
       }
     }
   }
-}
 
-template <typename scalar_t>
-void atomicadaptiveaveragegradinput_loop(
-    scalar_t* gradInput_data, const scalar_t* gradOutput_data,
-    int64_t totalZ,
-    int isizeT, int isizeH, int isizeW,
-    int osizeT, int osizeH, int osizeW) {
-  int64_t offsetZ = 0;
-  dim3 threads(32, 8);
-  int blocksH = std::max((int)(16L / totalZ), 1);
-  while (totalZ > 0) {
-    dim3 blocks(totalZ > 65535 ? 65535 : totalZ, blocksH);
-    atomicadaptiveaveragegradinput<<<blocks, threads, 0, at::cuda::getCurrentCUDAStream()>>>(
-        gradInput_data, gradOutput_data,
-        isizeT, isizeH, isizeW,
-        osizeT, osizeH, osizeW,
-        offsetZ);
-    C10_CUDA_KERNEL_LAUNCH_CHECK();
-    totalZ -= 65535;
-    offsetZ += 65535;
+  scalar_t* out = gradInput + (plane * isizeH + ih) * isizeW + iw0;
+#pragma unroll
+  for (int v = 0; v < VEC; ++v) {
+    if (iw0 + v < isizeW) {
+      out[v] = static_cast<scalar_t>(sum[v]);
+    }
   }
 }
 
@@ -430,8 +454,6 @@ void adaptive_avg_pool3d_backward_out_cuda_template(
     return;
   }
 
-  gradInput.zero_();
-
   int64_t sizeD, isizeT, isizeH, isizeW;
   int64_t osizeT, osizeH, osizeW;
   int64_t totalZ;
@@ -456,42 +478,64 @@ void adaptive_avg_pool3d_backward_out_cuda_template(
     osizeW = gradOutput.size(4);
   }
 
-  bool atomic = (isizeW%osizeW != 0) || (isizeH%osizeH != 0) || (isizeT%osizeT != 0);
-
   if (input.ndimension() == 4) {
-    totalZ = atomic ? sizeD * osizeT : sizeD * isizeT;
+    totalZ = sizeD * isizeT;
   } else {
-    int sizeB = input.size(0);
-    totalZ = atomic ? sizeB * sizeD * osizeT : sizeB * sizeD * isizeT;
+    totalZ = input.size(0) * sizeD * isizeT;
   }
 
-  if (atomic) {
-    AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
-        input.scalar_type(), "adaptive_avg_pool3d_backward_cuda", [&] {
-          scalar_t* gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
-          const scalar_t* gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
+  // Every input pixel gathers its gradient from the outputs that cover it, in
+  // a fixed order: deterministic, no atomics, for divisible and non-divisible
+  // sizes alike.
+  constexpr int VEC = kAdaptiveAvgPool3dGatherVec;
+  const int64_t groupsW = (isizeW + VEC - 1) / VEC;
+  const int64_t total = totalZ * isizeH * groupsW;
+  const int64_t int_max = std::numeric_limits<int32_t>::max();
+  const bool divisible = isizeT % osizeT == 0 && isizeH % osizeH == 0 && isizeW % osizeW == 0;
+  const bool use_32bit = gradInput.numel() <= int_max && gradOutput.numel() <= int_max &&
+      isizeT * osizeT <= int_max && isizeH * osizeH <= int_max && isizeW * osizeW <= int_max;
 
-          atomicadaptiveaveragegradinput_loop(
-              gradInput_data, gradOutput_data,
-              totalZ,
-              isizeT, isizeH, isizeW,
-              osizeT, osizeH, osizeW);
-        });
-  } else {
-    AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
-        input.scalar_type(), "adaptive_avg_pool3d_backward_cuda", [&] {
-          using accscalar_t = at::acc_type<scalar_t, true>;
+  AT_DISPATCH_FLOATING_TYPES_AND2(kHalf, kBFloat16,
+      input.scalar_type(), "adaptive_avg_pool3d_backward_cuda", [&] {
+        using accscalar_t = at::acc_type<scalar_t, true>;
 
-          scalar_t* gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
-          const scalar_t* gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
+        scalar_t* gradInput_data = gradInput.mutable_data_ptr<scalar_t>();
+        const scalar_t* gradOutput_data = gradOutput.const_data_ptr<scalar_t>();
 
+        if (!use_32bit) {
           adaptiveaveragegradinput_loop<scalar_t, accscalar_t>(
               gradInput_data, gradOutput_data,
               totalZ,
               isizeT, isizeH, isizeW,
               osizeT, osizeH, osizeW);
-        });
-  }
+          return;
+        }
+        using at::cuda::detail::IntDivider;
+        const dim3 grid(ceil_div(total, int64_t(256)));
+        if (divisible) {
+          adaptiveaveragegradinput_fast<scalar_t, accscalar_t, true>
+            <<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              gradInput_data, gradOutput_data,
+              isizeT, isizeH, isizeW, osizeT, osizeH, osizeW,
+              IntDivider<uint32_t>(isizeT), IntDivider<uint32_t>(isizeH),
+              IntDivider<uint32_t>(isizeW),
+              IntDivider<uint32_t>(isizeT / osizeT), IntDivider<uint32_t>(isizeH / osizeH),
+              IntDivider<uint32_t>(isizeW / osizeW),
+              IntDivider<uint32_t>(groupsW), static_cast<int>(total),
+              accscalar_t(1) / ((isizeT / osizeT) * (isizeH / osizeH) * (isizeW / osizeW)));
+        } else {
+          adaptiveaveragegradinput_fast<scalar_t, accscalar_t, false>
+            <<<grid, 256, 0, at::cuda::getCurrentCUDAStream()>>>(
+              gradInput_data, gradOutput_data,
+              isizeT, isizeH, isizeW, osizeT, osizeH, osizeW,
+              IntDivider<uint32_t>(isizeT), IntDivider<uint32_t>(isizeH),
+              IntDivider<uint32_t>(isizeW),
+              IntDivider<uint32_t>(osizeT), IntDivider<uint32_t>(osizeH),
+              IntDivider<uint32_t>(osizeW),
+              IntDivider<uint32_t>(groupsW), static_cast<int>(total), accscalar_t(0));
+        }
+        C10_CUDA_KERNEL_LAUNCH_CHECK();
+      });
 }
 
 } // namespace
@@ -514,9 +558,6 @@ Tensor adaptive_avg_pool3d_cuda(
 Tensor& adaptive_avg_pool3d_backward_out_cuda(const Tensor& gradOutput_,
     const Tensor& input,
     Tensor& gradInput) {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("adaptive_avg_pool3d_backward_out_cuda");
   adaptive_avg_pool3d_backward_out_cuda_template(gradInput, gradOutput_, input);
   return gradInput;
 }
@@ -524,9 +565,6 @@ Tensor& adaptive_avg_pool3d_backward_out_cuda(const Tensor& gradOutput_,
 Tensor adaptive_avg_pool3d_backward_cuda(
     const Tensor& gradOutput_,
     const Tensor& input) {
-  // See Note [Writing Nondeterministic Operations]
-  // Nondeterministic because of atomicAdd usage
-  globalContext().alertNotDeterministic("adaptive_avg_pool3d_backward_cuda");
   auto gradInput = at::empty_like(input, LEGACY_CONTIGUOUS_MEMORY_FORMAT);
   adaptive_avg_pool3d_backward_out_cuda_template(gradInput, gradOutput_, input);
   return gradInput;
