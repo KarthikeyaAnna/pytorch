@@ -490,6 +490,39 @@ def _could_dynamic_scale_rblock(
     )
 
 
+def read_autotune_cache(
+    autotune_cache: AutotuneCache,
+    configs: list[Config],
+    inductor_meta: InductorMeta,
+    skip_read: bool = False,
+) -> tuple[list[Config], dict[str, Any]]:
+    """Read the best config for configs from autotune_cache. Returns the configs to
+    compile, which a hit narrows to the cached best one, and the cache state for
+    CachingAutotuner.autotune_cache_info."""
+    autotune_cache_info: dict[str, Any] = {}
+    best_config = None
+    if not skip_read:
+        best_config = autotune_cache.read_best(inductor_meta, configs)
+    if best_config:
+        configs = [best_config]
+        autotune_cache_info["best_config"] = triton_config_to_hashable(best_config)
+        autotune_cache_info["autotune_cache_state"] = "hit"
+        if getattr(best_config, "found_by_coordesc", False):
+            autotune_cache_info["found_by_coordesc"] = True
+    else:
+        autotune_cache_info["autotune_cache_state"] = "miss"
+        autotune_cache_info["num_configs"] = len(configs)
+        if inductor_meta.get("coordinate_descent_tuning"):
+            autotune_cache_info["coordesc_tuning"] = True
+            if len(configs) == 1:
+                # This is the config that coordinate descent tuning started at, which
+                # is not the same as the final config chosen (i.e. only_config, best_config)
+                autotune_cache_info["coordesc_tuning_start_config"] = (
+                    triton_config_to_hashable(configs[0])
+                )
+    return configs, autotune_cache_info
+
+
 def check_autotune_cache(
     configs: list[Config],
     filename: str | None,
@@ -520,29 +553,9 @@ def check_autotune_cache(
         watchdog.report_phase(watchdog.Phase.QUERYING_CACHE)
         autotune_cache = AutotuneCache.create(inductor_meta, filename, configs_hash)
         if autotune_cache:
-            best_config = None
-            if not skip_read:
-                best_config = autotune_cache.read_best(inductor_meta, configs)
-            if best_config:
-                configs = [best_config]
-                autotune_cache_info["best_config"] = triton_config_to_hashable(
-                    best_config
-                )
-                autotune_cache_info["autotune_cache_state"] = "hit"
-                if getattr(best_config, "found_by_coordesc", False):
-                    autotune_cache_info["found_by_coordesc"] = True
-
-            else:
-                autotune_cache_info["autotune_cache_state"] = "miss"
-                autotune_cache_info["num_configs"] = len(configs)
-                if inductor_meta.get("coordinate_descent_tuning"):
-                    autotune_cache_info["coordesc_tuning"] = True
-                    if len(configs) == 1:
-                        # This is the config that coordinate descent tuning started at, which
-                        # is not the same as the final config chosen (i.e. only_config, best_config)
-                        autotune_cache_info["coordesc_tuning_start_config"] = (
-                            triton_config_to_hashable(configs[0])
-                        )
+            configs, autotune_cache_info = read_autotune_cache(
+                autotune_cache, configs, inductor_meta, skip_read=skip_read
+            )
     else:
         if len(configs) == 1:
             autotune_cache_info["autotune_cache_state"] = "only 1 config"
@@ -787,6 +800,9 @@ class CachingAutotuner(KernelInterface):
         self.deterministic_mode = self.inductor_meta.get("deterministic", False)
 
         self.save_cache_hook = save_cache_hook
+        # For a kernel compiled on its first launch, the autotune cache that launch
+        # reads; see _cached_autotune.
+        self.first_launch_autotune_cache: AutotuneCache | None = None
         self.mutated_arg_names = mutated_arg_names
         self.reset_to_zero_arg_names = (
             [] if reset_to_zero_arg_names is None else reset_to_zero_arg_names
@@ -796,6 +812,8 @@ class CachingAutotuner(KernelInterface):
             size_hints, fn, self.inductor_meta, heuristic_type
         )
         self.configs = [cached_config] if cached_config else configs
+        # config.autotune_lookup_table takes precedence over the autotune cache.
+        self.configs_from_lookup_table = cached_config is not None
 
         self.heuristic_type = heuristic_type
         self.custom_kernel = custom_kernel
@@ -996,7 +1014,22 @@ class CachingAutotuner(KernelInterface):
                 self._fall_back_to_tuning(e)
                 self._precompile_worker()
             return
-        with self.lock:
+        first_launch = self.inductor_meta.get("compile_on_first_launch", False)
+        with (
+            self.lock,
+            dynamo_timed(
+                "CachingAutotuner.compile_on_first_launch",
+                log_pt2_compile_event=True,
+                metadata={"kernel_name": self.inductor_meta.get("kernel_name")},
+                dynamo_compile_column_us="triton_compile_time_us",
+                compile_id=self.compile_id,
+                is_backward=self.is_backward,
+                log_waitcounter=True,
+                waitcounter_name_override="compile_triton",
+            )
+            if first_launch and not self.compile_results
+            else contextlib.nullcontext(),
+        ):
             # Helper function for reloading a kernel generated in a worker
             # in the parent class. Normally we don't need to reload the kernel
             # in the parent process, but in certain cases (coordesc tuning, dynamic_scale_rblock),
@@ -1053,6 +1086,43 @@ class CachingAutotuner(KernelInterface):
             raise AssertionError("launchers already populated before precompile")
         if not self.configs:
             raise NoTritonConfigsError("No triton configs are available")
+        if self.inductor_meta.get("compile_on_first_launch", False):
+            # The int64 version of a dual kernel compiles here, in this process, on
+            # its first launch, not in a compile worker: point Triton at the ptxas and
+            # libdevice the workers use. These set process-wide environment variables,
+            # always to the same values, so kernels compiling at once on other threads
+            # see the same ones. Only once compiling is allowed: a forbidden launch
+            # changes nothing.
+            from torch.compiler._no_compile import check_compilation_allowed
+
+            from .compile_tasks import (
+                _set_triton_libdevice_path,
+                _set_triton_ptxas_path,
+            )
+
+            check_compilation_allowed(
+                "Triton kernel compilation",
+                f"{self.inductor_meta.get('kernel_name')} is the int64 version of a "
+                "dual_index_dtype_kernels kernel, which this graph compiles on its "
+                "first launch, once a size passes int32. To run it without compiling, "
+                "compile the graph into a precompile artifact "
+                "(torch.compiler.precompile), which compiles this version with the "
+                "graph, or set torch._inductor.config.dual_index_dtype_kernels=False "
+                "together with avoid_32bit_indexing_guards=True, which builds one "
+                "64-bit kernel with no guard on the sizes.",
+            )
+            _set_triton_ptxas_path()
+            _set_triton_libdevice_path(
+                self.inductor_meta.get("first_launch_config", {}).get(
+                    "use_pytorch_libdevice"
+                )
+            )
+            # The autotune cache was not read when the kernel was built; see
+            # _cached_autotune.
+            if self.first_launch_autotune_cache is not None:
+                self.configs, self.autotune_cache_info = read_autotune_cache(
+                    self.first_launch_autotune_cache, self.configs, self.inductor_meta
+                )
 
         compile_results = []
         exc_msg = ""
@@ -3471,7 +3541,11 @@ class StaticTritonCompileResult(CompileResult[_T]):
         None sends the caller to TritonCompileResult instead; the bypass reason is
         logged, and strict_static_triton_launcher turns it into an error.
         """
-        if not torch._inductor.config.use_static_triton_launcher:
+        use_static_triton_launcher = inductor_meta.get("first_launch_config", {}).get(
+            "use_static_triton_launcher",
+            torch._inductor.config.use_static_triton_launcher,
+        )
+        if not use_static_triton_launcher:
             return None
 
         def check_can_launch() -> _KernelType:
@@ -4246,7 +4320,11 @@ def _cached_autotune(
         filename,
         inductor_meta,
         dynamic_scale_rblock_eligible=dynamic_scale_rblock_eligible,
-        skip_read=skip_cache_read,
+        # A kernel compiled on its first launch reads the cache then, in
+        # _precompile_worker: most never launch, and reading it here would read it
+        # in this process, one kernel at a time, whenever the module loads.
+        skip_read=skip_cache_read
+        or inductor_meta.get("compile_on_first_launch", False),
     )
     mutated_arg_names = cast("list[str]", inductor_meta.pop("mutated_arg_names", ()))
     optimize_mem = inductor_meta.pop("optimize_mem", True)
@@ -4260,7 +4338,7 @@ def _cached_autotune(
     if "reset_to_zero" in triton_meta:
         reset_to_zero_arg_names.extend(triton_meta.pop("reset_to_zero"))
 
-    def decorator(fn):
+    def build(fn):
         # Remove XBLOCK from config if it's not a function argument.
         # This way, coordinate descent tuning will not try to tune it.
         #
@@ -4311,6 +4389,17 @@ def _cached_autotune(
             filename=filename,
             autotune_cache_info=autotune_cache_info,
         )
+
+    def decorator(fn):
+        tuner = build(fn)
+        if inductor_meta.get("compile_on_first_launch", False):
+            if not tuner.configs_from_lookup_table:
+                # The first launch reads the cache that the tuning result is saved
+                # to. Its key comes from the configs as they were before build removed
+                # XBLOCK, so a cache made from the tuner's configs then would not find
+                # the entry.
+                tuner.first_launch_autotune_cache = autotune_cache
+        return tuner
 
     return decorator
 
