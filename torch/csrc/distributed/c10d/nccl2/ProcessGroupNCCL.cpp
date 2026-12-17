@@ -228,25 +228,35 @@ ProcessGroupNCCL::~ProcessGroupNCCL() {
     // Abort the NCCL communicator since we can't do a clean finalization.
     // Open-coded rather than abortNcclComm() so a failure cannot throw out of
     // the destructor (abortNcclComm() throws on a failed or timed-out abort).
-    if (nccl_comm_) {
-      // Drop our symmetric-memory registration while nccl_comm_ is still valid
-      // (it is nulled below, before detachMemoryHook runs).
-      retireComm();
-      // Best effort to abort the communicator - ignore errors since we're
-      // in the destructor
-      if (nccl_api_) {
+    ncclComm_t comm = nullptr;
+    {
+      // Hold memory_registration_mutex_ only long enough to detach nccl_comm_
+      // from future allocator callbacks. Never hold it across retireComm() or
+      // commAbort().
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      comm = std::exchange(nccl_comm_, nullptr);
+    }
+    if (comm != nullptr) {
+      const bool drained = retireComm(comm);
+      if (!drained) {
+        TC_LOG(ERROR, this)
+            << "Skipping ncclCommAbort during destruction because a "
+               "communicator borrow did not drain before timeout; abandoning "
+               "communicator to avoid use-after-free";
+      } else if (nccl_api_) {
+        // Best effort to abort the communicator - ignore errors since we're
+        // in the destructor
         try {
           waitForNcclCompletion(
               *nccl_api_,
-              nccl_comm_,
-              nccl_api_->commAbort(nccl_comm_),
+              comm,
+              nccl_api_->commAbort(comm),
               options_c10d_->timeout,
               "NCCL Abort failed during destruction");
         } catch (const std::exception& e) {
           LOG(ERROR) << e.what();
         }
       }
-      nccl_comm_ = nullptr;
     }
   }
 
@@ -543,6 +553,7 @@ void ProcessGroupNCCL::abort() {
     // teardown, so work in flight reports it instead of completing.
     stopWatchdog();
     comm_state_ = CommState::ERROR;
+    runAbortHooks();
     abortNcclComm();
   }
 }
@@ -666,31 +677,69 @@ void ProcessGroupNCCL::finalize() {
   // Note: If abortNcclComm() was called, nccl_comm_ is already nullptr and this
   // is skipped. We must not call commDestroy after commAbort per NCCL docs.
   if (nccl_comm_) {
-    detachMemoryHook();
-    retireComm();
-    // Deregister comm from the CachingAllocator
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commDestroy(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Destroy failed");
-    nccl_comm_ = nullptr;
+    const bool drained = retireComm();
+    if (!drained) {
+      TC_LOG(ERROR, this)
+          << "Skipping ncclCommDestroy because a communicator borrow did not "
+             "drain before timeout; abandoning communicator to avoid "
+             "use-after-free";
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        nccl_comm_ = nullptr;
+      }
+      detachMemoryHook();
+    } else {
+      detachMemoryHook();
+      ncclComm_t comm = nullptr;
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        comm = std::exchange(nccl_comm_, nullptr);
+      }
+      if (comm != nullptr) {
+        // Deregister comm from the CachingAllocator
+        waitForNcclCompletion(
+            *nccl_api_,
+            comm,
+            nccl_api_->commDestroy(comm),
+            options_c10d_->timeout,
+            "NCCL Destroy failed");
+      }
+    }
   }
 }
 
 void ProcessGroupNCCL::abortNcclComm() {
-  detachMemoryHook();
-  retireComm();
-  if (nccl_comm_) {
-    waitForNcclCompletion(
-        *nccl_api_,
-        nccl_comm_,
-        nccl_api_->commAbort(nccl_comm_),
-        options_c10d_->timeout,
-        "NCCL Abort failed");
-    nccl_comm_ = nullptr;
+  ncclComm_t comm = nullptr;
+  {
+    // Hold memory_registration_mutex_ only long enough to detach nccl_comm_
+    // from future allocator callbacks. Never hold it across retireComm()
+    // (which waits on comm borrows that may allocate/free CUDA memory) or
+    // commAbort().
+    std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+    comm = std::exchange(nccl_comm_, nullptr);
   }
+  try {
+    if (comm != nullptr) {
+      const bool drained = retireComm(comm);
+      if (!drained) {
+        TC_LOG(ERROR, this)
+            << "Skipping ncclCommAbort because a communicator borrow did not "
+               "drain before timeout; abandoning communicator to avoid "
+               "use-after-free";
+      } else {
+        waitForNcclCompletion(
+            *nccl_api_,
+            comm,
+            nccl_api_->commAbort(comm),
+            options_c10d_->timeout,
+            "NCCL Abort failed");
+      }
+    }
+  } catch (...) {
+    detachMemoryHook();
+    throw;
+  }
+  detachMemoryHook();
 }
 
 void ProcessGroupNCCL::stopWatchdog() {
@@ -784,8 +833,20 @@ void ProcessGroupNCCL::revokeNcclComm() {
   }
   TC_LOG(INFO, this) << "Calling abort hooks before commRevoke.";
   runAbortHooks();
+  const bool drained = retireComm();
+  if (!drained) {
+    TC_LOG(ERROR, this)
+        << "Skipping ncclCommRevoke because a communicator borrow did not "
+           "drain before timeout; abandoning communicator to avoid "
+           "use-after-free";
+    {
+      std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+      nccl_comm_ = nullptr;
+    }
+    detachMemoryHook();
+    return;
+  }
   detachMemoryHook();
-  retireComm();
   if (nccl_comm_) {
     try {
       waitForNcclCompletion(
@@ -812,9 +873,13 @@ void ProcessGroupNCCL::publishComm() {
       getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
 }
 
-void ProcessGroupNCCL::retireComm() {
-  ::c10d::retireNCCLComm(
-      getGroupUid(), reinterpret_cast<void*>(nccl_comm_), device_);
+bool ProcessGroupNCCL::retireComm() {
+  return retireComm(nccl_comm_);
+}
+
+bool ProcessGroupNCCL::retireComm(ncclComm_t comm) {
+  return ::c10d::retireNCCLComm(
+      getGroupUid(), reinterpret_cast<void*>(comm), device_);
 }
 
 // Point-to-Point Operations

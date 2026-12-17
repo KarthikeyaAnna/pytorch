@@ -468,24 +468,39 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   });
   std::unique_lock revokeLock(revoke_mutex_);
   ncclComm_t oldComm = nullptr;
+  bool oldCommDrained = true;
   if (init_state_ == InitializationState::INITIALIZED) {
     auto workStatus = workq_.garbageCollect();
     // Before the revoke: a revoked kernel's end event can otherwise complete
     // its work successfully.
     workq_.cancelPending();
-    if (nccl_comm_ && !revoked_.exchange(true) &&
-        (workStatus == WorkNCCL::WorkStatus::NOT_STARTED ||
-         workStatus == WorkNCCL::WorkStatus::INPROGRESS)) {
-      NCCL_CHECK_IGNORE(
-          nccl_api_,
-          nccl_api_->commRevoke(nccl_comm_),
-          "NCCL commRevoke failed during reconfigure");
+    const bool alreadyRevoked = revoked_.exchange(true);
+    oldCommDrained = retireComm();
+    if (!oldCommDrained) {
+      TC_LOG(ERROR, this)
+          << "Abandoning old NCCL communicator during reconfigure because a "
+             "communicator borrow did not drain before timeout";
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        nccl_comm_ = nullptr;
+      }
+      detachMemoryHook();
+    } else {
+      detachMemoryHook();
+      if (nccl_comm_ && !alreadyRevoked &&
+          (workStatus == WorkNCCL::WorkStatus::NOT_STARTED ||
+           workStatus == WorkNCCL::WorkStatus::INPROGRESS)) {
+        NCCL_CHECK_IGNORE(
+            nccl_api_,
+            nccl_api_->commRevoke(nccl_comm_),
+            "NCCL commRevoke failed during reconfigure");
+      }
+      {
+        std::lock_guard<std::mutex> lock(memory_registration_mutex_);
+        oldComm = std::exchange(nccl_comm_, nullptr);
+      }
     }
 
-    detachMemoryHook();
-    retireComm();
-
-    oldComm = std::exchange(nccl_comm_, nullptr);
     init_state_ = InitializationState::UNINITIALIZED;
     // The handle must not advertise a communicator this rank no longer has.
     reconfigure_uuid_ = -1;
@@ -529,6 +544,10 @@ c10::intrusive_ptr<::c10d::Work> ProcessGroupNCCL::reconfigure(
   ncclComm_t newComm = nullptr;
   try {
     if (inQuorum) {
+      TORCH_CHECK(
+          oldCommDrained && oldComm != nullptr,
+          "Cannot shrink NCCL communicator during reconfigure because the "
+          "previous communicator was abandoned after a borrow drain timeout");
       newComm = shrinkAndGrowComm(
           *nccl_api_,
           oldComm,
